@@ -1,0 +1,10 @@
+{
+  "description": "Helps UTM Faculty of Computing students explore timetable, room availability, and analytics with clear no-result guidance and persistent light or dark mode.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
