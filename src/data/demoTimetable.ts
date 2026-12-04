@@ -179,15 +179,18 @@ function compact(value: string) {
   return value.trim().replace(/\s+/g, "").toLowerCase();
 }
 
-export function resolveDemoPrincipal(role: UserRole, identifier: string): AuthenticatedPrincipal {
-  const principals = DEMO_PRINCIPALS[role];
+/**
+ * Returns the predefined demo account whose ID exactly matches the identifier
+ * (case and whitespace ignored) for the selected role, or null. Unknown IDs and
+ * IDs that belong to another role never resolve to a different person.
+ */
+export function resolveDemoPrincipal(
+  role: UserRole,
+  identifier: string,
+): AuthenticatedPrincipal | null {
   const requested = compact(identifier);
-  const exact = principals.find((principal) => compact(principal.id) === requested);
-  if (exact) return exact;
-  if (!requested) return principals[0];
-
-  const index = [...requested].reduce((sum, character) => sum + character.charCodeAt(0), 0);
-  return principals[index % principals.length];
+  if (!requested) return null;
+  return DEMO_PRINCIPALS[role].find((principal) => compact(principal.id) === requested) ?? null;
 }
 
 export function getDemoTimetable(role: UserRole, principalId: string) {

@@ -1,26 +1,33 @@
-import { useEffect, useMemo, useState } from "react";
-import { BottomNavigation, EmptyState, SecondaryButton, ThemeToggle } from "../components/ui";
-import { navigationForRole } from "../auth/rbac";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BottomNavigation,
+  EmptyState,
+  SecondaryButton,
+  ThemeToggle,
+  type NavigationItem,
+} from "../components/ui";
+import AlertBell from "../components/AlertBell";
+import { can, navigationForRole } from "../auth/rbac";
+import { useActiveSession } from "../auth/SessionContext";
 import GoogleChart from "../components/GoogleChart";
 import { DEMO_ROOMS, DEMO_ROOM_BOOKINGS, ROOM_TIME_SLOTS } from "../data/demoRooms";
-import { DEMO_SEMESTERS, getDemoTimetable } from "../data/demoTimetable";
-import type { Room, RoomScheduleStatus } from "../types/rooms";
-import type { UserRole, Weekday } from "../types/timetable";
+import { CURRENT_SEMESTER_ID, getSemesters, getTimetableForSession } from "../data/timetableSource";
+import type { Room, RoomBooking, RoomScheduleStatus } from "../types/rooms";
+import type { Weekday } from "../types/timetable";
 import { formatDuration } from "../utils/analytics";
 import { getOccupancySummary, getRoomStatus, getRoomUsage, getTimeSlotUsage } from "../utils/rooms";
 import { formatTime, timeToMinutes, WEEKDAYS } from "../utils/timetable";
-import { normalizeSearch } from "../utils/search";
+import { matchesSearch } from "../utils/search";
 import { useTheme } from "../theme";
 
 type RoomDashboardProps = {
-  username: string;
-  principalId: string;
-  role: UserRole;
-  demoMode: boolean;
-  onNavigateTimetable: () => void;
-  onNavigateAnalytics: () => void;
+  onNavigate: (screen: NavigationItem) => void;
   onLogout: () => void;
 };
+
+// Stable empty lists keep memoised calculations from re-running every render.
+const NO_ROOMS: Room[] = [];
+const NO_BOOKINGS: RoomBooking[] = [];
 
 type RoomIcon =
   | "bell"
@@ -106,17 +113,13 @@ function statusCopy(status: RoomScheduleStatus) {
   return "Schedule Unknown";
 }
 
-export default function RoomDashboard({
-  username,
-  principalId,
-  role,
-  demoMode,
-  onNavigateTimetable,
-  onNavigateAnalytics,
-  onLogout,
-}: RoomDashboardProps) {
+export default function RoomDashboard({ onNavigate, onLogout }: RoomDashboardProps) {
+  const { session, principal, isDemo: demoMode } = useActiveSession();
+  const role = principal.role;
+  const canViewUtilisation = can(role, "rooms:utilisation");
+  const semesters = getSemesters();
   const { theme } = useTheme();
-  const [semesterId, setSemesterId] = useState(DEMO_SEMESTERS[0].id);
+  const [semesterId, setSemesterId] = useState(CURRENT_SEMESTER_ID);
   const [weekday, setWeekday] = useState<Weekday>("monday");
   const [timeSlotId, setTimeSlotId] = useState(ROOM_TIME_SLOTS[0].id);
   const [roomSearch, setRoomSearch] = useState("");
@@ -125,14 +128,16 @@ export default function RoomDashboard({
   const [profileOpen, setProfileOpen] = useState(false);
   const [toast, setToast] = useState("");
   const assignedSessions = useMemo(
-    () => (role === "lecturer" ? getDemoTimetable(role, principalId) : []),
-    [principalId, role],
+    // A lecturer checks rooms against their own teaching sessions only.
+    () => (role === "lecturer" ? getTimetableForSession(session, CURRENT_SEMESTER_ID) : []),
+    [role, session],
   );
   const [assignedSessionId, setAssignedSessionId] = useState(() => assignedSessions[0]?.id ?? "");
+  const loadingTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setStatus("ready"), 550);
-    return () => window.clearTimeout(timer);
+    loadingTimer.current = window.setTimeout(() => setStatus("ready"), 550);
+    return () => window.clearTimeout(loadingTimer.current);
   }, []);
 
   useEffect(() => {
@@ -141,27 +146,32 @@ export default function RoomDashboard({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const currentSemester = semesterId === DEMO_SEMESTERS[0].id;
-  const rooms = currentSemester && demoMode ? DEMO_ROOMS : [];
-  const bookings = currentSemester && demoMode ? DEMO_ROOM_BOOKINGS : [];
-  const selectedSemester = DEMO_SEMESTERS.find((semester) => semester.id === semesterId)!;
+  const currentSemester = semesterId === CURRENT_SEMESTER_ID;
+  const rooms = currentSemester && demoMode ? DEMO_ROOMS : NO_ROOMS;
+  const bookings = currentSemester && demoMode ? DEMO_ROOM_BOOKINGS : NO_BOOKINGS;
+  const selectedSemester = semesters.find((semester) => semester.id === semesterId) ?? semesters[0];
+  // Lecturers without an assigned session pick the day and time slot manually.
+  const showSlotPicker = canViewUtilisation || assignedSessions.length === 0;
   const selectedSlot = ROOM_TIME_SLOTS.find((slot) => slot.id === timeSlotId)!;
   const assignedSession = assignedSessions.find((session) => session.id === assignedSessionId);
   const activeDay = assignedSession?.day ?? weekday;
-  const activeSlot = assignedSession
-    ? {
-        id: assignedSession.id,
-        label: `${formatTime(assignedSession.startTime)} – ${formatTime(assignedSession.endTime)}`,
-        startTime: assignedSession.startTime,
-        endTime: assignedSession.endTime,
-      }
-    : selectedSlot;
-  const displayName = username;
-  const normalizedSearch = normalizeSearch(roomSearch);
+  const activeSlot = useMemo(
+    () =>
+      assignedSession
+        ? {
+            id: assignedSession.id,
+            label: `${formatTime(assignedSession.startTime)} – ${formatTime(assignedSession.endTime)}`,
+            startTime: assignedSession.startTime,
+            endTime: assignedSession.endTime,
+          }
+        : selectedSlot,
+    [assignedSession, selectedSlot],
+  );
+  const displayName = principal.displayName;
   const filteredRooms = useMemo(
     () =>
       rooms.filter((room) => {
-        if (!normalizedSearch) return true;
+        if (!roomSearch.trim()) return true;
         const roomStatus = statusCopy(getRoomStatus(room, bookings, activeDay, activeSlot));
         const availabilityTerms =
           roomStatus === "No Scheduled Booking"
@@ -192,9 +202,9 @@ export default function RoomDashboard({
             formatTime(booking.endTime),
           ]),
         ];
-        return values.some((value) => normalizeSearch(value ?? "").includes(normalizedSearch));
+        return matchesSearch(roomSearch, values);
       }),
-    [activeDay, activeSlot, bookings, normalizedSearch, rooms],
+    [activeDay, activeSlot, bookings, roomSearch, rooms],
   );
   const occupancy = useMemo(
     () => getOccupancySummary(filteredRooms, bookings, activeDay, activeSlot),
@@ -295,12 +305,13 @@ export default function RoomDashboard({
   function updateFilter(action: () => void) {
     action();
     setStatus("loading");
-    window.setTimeout(() => setStatus("ready"), 280);
+    window.clearTimeout(loadingTimer.current);
+    loadingTimer.current = window.setTimeout(() => setStatus("ready"), 280);
   }
 
   function resetFilters() {
     updateFilter(() => {
-      setSemesterId(DEMO_SEMESTERS[0].id);
+      setSemesterId(CURRENT_SEMESTER_ID);
       setWeekday("monday");
       setTimeSlotId(ROOM_TIME_SLOTS[0].id);
       setRoomSearch("");
@@ -333,13 +344,7 @@ export default function RoomDashboard({
           </div>
           <div className="header-actions">
             <ThemeToggle />
-            <button
-              type="button"
-              aria-label="Notifications"
-              onClick={() => setToast("You have no new room schedule notifications.")}
-            >
-              <Icon name="bell" />
-            </button>
+            <AlertBell onActivate={(message) => setToast(message)} />
             <button
               type="button"
               className="avatar-button"
@@ -362,10 +367,10 @@ export default function RoomDashboard({
         </div>
         <div className="page-intro rooms-intro">
           <div>
-            <p>{role === "admin" ? "FACULTY SCHEDULING OVERVIEW" : "TEACHING ROOM CHECK"}</p>
-            <h1>{role === "admin" ? "Room Utilisation" : "Classroom Availability"}</h1>
+            <p>{canViewUtilisation ? "FACULTY SCHEDULING OVERVIEW" : "TEACHING ROOM CHECK"}</p>
+            <h1>{canViewUtilisation ? "Room Utilisation" : "Classroom Availability"}</h1>
             <span>
-              {role === "admin"
+              {canViewUtilisation
                 ? "Monitor classroom occupancy and scheduled room usage across the Faculty of Computing."
                 : "Check rooms against the exact day and time of one of your assigned classes."}
             </span>
@@ -381,7 +386,7 @@ export default function RoomDashboard({
       <div className="dashboard-content rooms-content">
         <aside className="room-limitation">
           <strong>
-            {role === "admin" ? "Scheduled bookings only" : "Availability check only"}
+            {canViewUtilisation ? "Scheduled bookings only" : "Availability check only"}
           </strong>
           <span>
             “No Scheduled Booking” does not confirm that a room is physically empty.
@@ -398,10 +403,10 @@ export default function RoomDashboard({
             </span>
             <div>
               <h2 id="room-filters-heading">
-                {role === "admin" ? "Room Filters" : "Assigned Class & Room Search"}
+                {canViewUtilisation ? "Room Filters" : "Assigned Class & Room Search"}
               </h2>
               <p>
-                {role === "admin"
+                {canViewUtilisation
                   ? "Refine all room statistics and charts."
                   : "Choose your teaching session, then search relevant faculty rooms."}
               </p>
@@ -411,7 +416,7 @@ export default function RoomDashboard({
             </button>
           </div>
           <div className="room-filter-grid">
-            {role === "lecturer" && (
+            {role === "lecturer" && assignedSessions.length > 0 && (
               <label className="room-search-field">
                 <span>Assigned Teaching Session</span>
                 <select
@@ -437,14 +442,14 @@ export default function RoomDashboard({
                 value={semesterId}
                 onChange={(event) => updateFilter(() => setSemesterId(event.target.value))}
               >
-                {DEMO_SEMESTERS.map((semester) => (
+                {semesters.map((semester) => (
                   <option value={semester.id} key={semester.id}>
                     {semester.label}
                   </option>
                 ))}
               </select>
             </label>
-            {role === "admin" && (
+            {showSlotPicker && (
               <label>
                 <span>Weekday</span>
                 <select
@@ -461,7 +466,7 @@ export default function RoomDashboard({
                 </select>
               </label>
             )}
-            {role === "admin" && (
+            {showSlotPicker && (
               <label>
                 <span>Time Slot</span>
                 <select
@@ -559,11 +564,10 @@ export default function RoomDashboard({
                       room,
                       scheduleStatus: getRoomStatus(room, bookings, activeDay, activeSlot),
                     }))
-                    .sort((first, second) =>
-                      first.scheduleStatus === "no-booking" &&
-                      second.scheduleStatus !== "no-booking"
-                        ? -1
-                        : 0,
+                    .sort(
+                      (first, second) =>
+                        Number(second.scheduleStatus === "no-booking") -
+                        Number(first.scheduleStatus === "no-booking"),
                     )
                     .map(({ room, scheduleStatus }) => {
                       const upcoming = nextBooking(room);
@@ -618,7 +622,7 @@ export default function RoomDashboard({
               )}
             </section>
 
-            {role === "admin" && (
+            {canViewUtilisation && (
               <>
                 <section
                   className="rooms-section occupancy-section"
@@ -803,8 +807,7 @@ export default function RoomDashboard({
         activeItem="rooms"
         allowedItems={navigationForRole(role)}
         onNavigate={(item) => {
-          if (item === "timetable") onNavigateTimetable();
-          if (item === "analytics") onNavigateAnalytics();
+          if (item !== "rooms") onNavigate(item);
         }}
         onLogout={onLogout}
       />

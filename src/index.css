@@ -2438,7 +2438,8 @@ input[type="checkbox"] {
   margin-top: 10px;
 }
 
-.room-usage-list button {
+.room-usage-list button,
+.room-usage-list > article {
   display: flex;
   width: 100%;
   align-items: center;
@@ -2452,14 +2453,20 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 
-.room-usage-list button > span {
+.room-usage-list > article {
+  cursor: default;
+}
+
+.room-usage-list button > span,
+.room-usage-list > article > span {
   display: flex;
   min-width: 0;
   flex-direction: column;
   gap: 2px;
 }
 
-.room-usage-list button > span:last-child {
+.room-usage-list button > span:last-child,
+.room-usage-list > article > span:last-child {
   flex: 0 0 auto;
   align-items: flex-end;
   color: #718498;
@@ -3701,6 +3708,7 @@ input[type="checkbox"] {
     .room-status-card,
     .occupancy-grid article,
     .room-usage-list button,
+    .room-usage-list > article,
     .slot-usage-list > button,
     .room-detail-sessions article,
     .analytics-filters,

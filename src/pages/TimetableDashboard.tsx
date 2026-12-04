@@ -1,21 +1,31 @@
-import { useEffect, useMemo, useState } from "react";
-import { BottomNavigation, EmptyState, SecondaryButton, ThemeToggle } from "../components/ui";
-import { navigationForRole } from "../auth/rbac";
-import { DEMO_SEMESTERS, getDemoTimetable } from "../data/demoTimetable";
-import type { TimetableClass, UserRole, Weekday } from "../types/timetable";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BottomNavigation,
+  EmptyState,
+  SecondaryButton,
+  ThemeToggle,
+  type NavigationItem,
+} from "../components/ui";
+import AlertBell from "../components/AlertBell";
+import { dataScopeForRole, navigationForRole } from "../auth/rbac";
+import { useActiveSession } from "../auth/SessionContext";
+import { CURRENT_SEMESTER_ID, getSemesters, getTimetableForSession } from "../data/timetableSource";
+import type { ClashReason, TimetableClass, Weekday } from "../types/timetable";
 import { searchTimetable } from "../utils/search";
 import { detectClashes, formatTime, getSummary, timeToMinutes, WEEKDAYS } from "../utils/timetable";
 
 type DashboardStatus = "loading" | "ready" | "error" | "expired";
 
 type TimetableDashboardProps = {
-  username: string;
-  principalId: string;
-  role: UserRole;
-  demoMode: boolean;
-  onNavigateAnalytics: () => void;
-  onNavigateRooms: () => void;
+  onNavigate: (screen: NavigationItem) => void;
   onLogout: () => void;
+};
+
+const CLASH_REASON_LABELS: Record<ClashReason, string> = {
+  room: "same room",
+  lecturer: "same lecturer",
+  section: "same course section",
+  student: "shared students",
 };
 
 type IconName =
@@ -185,28 +195,30 @@ function ClassCard({
   );
 }
 
-export default function TimetableDashboard({
-  username,
-  principalId,
-  role,
-  demoMode,
-  onNavigateAnalytics,
-  onNavigateRooms,
-  onLogout,
-}: TimetableDashboardProps) {
+export default function TimetableDashboard({ onNavigate, onLogout }: TimetableDashboardProps) {
+  const { session, principal, isDemo: demoMode } = useActiveSession();
+  const role = principal.role;
+  const semesters = getSemesters();
   const [selectedDay, setSelectedDay] = useState<Weekday>("monday");
-  const [semesterId, setSemesterId] = useState(DEMO_SEMESTERS[0].id);
+  const [semesterId, setSemesterId] = useState(CURRENT_SEMESTER_ID);
   const [status, setStatus] = useState<DashboardStatus>("loading");
   const [weeklyView, setWeeklyView] = useState(false);
   const [selectedClass, setSelectedClass] = useState<TimetableClass | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [toast, setToast] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const loadingTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setStatus("ready"), 550);
-    return () => window.clearTimeout(timer);
+    loadingTimer.current = window.setTimeout(() => setStatus("ready"), 550);
+    return () => window.clearTimeout(loadingTimer.current);
   }, []);
+
+  function showLoadingFor(milliseconds: number) {
+    setStatus("loading");
+    window.clearTimeout(loadingTimer.current);
+    loadingTimer.current = window.setTimeout(() => setStatus("ready"), milliseconds);
+  }
 
   useEffect(() => {
     if (!toast) return;
@@ -214,13 +226,11 @@ export default function TimetableDashboard({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const selectedSemester = DEMO_SEMESTERS.find((item) => item.id === semesterId)!;
-  const baseRecords =
-    semesterId === DEMO_SEMESTERS[0].id
-      ? demoMode
-        ? getDemoTimetable(role, principalId)
-        : []
-      : [];
+  const selectedSemester = semesters.find((item) => item.id === semesterId) ?? semesters[0];
+  const baseRecords = useMemo(
+    () => getTimetableForSession(session, semesterId),
+    [semesterId, session],
+  );
   const records = useMemo(
     () => searchTimetable(baseRecords, searchQuery, role),
     [baseRecords, role, searchQuery],
@@ -228,12 +238,16 @@ export default function TimetableDashboard({
   const dayRecords = records
     .filter((item) => item.day === selectedDay)
     .sort((a, b) => timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
+  // Alerts and the weekly summary always cover the whole timetable: a search
+  // filters the schedule view but must never hide a clash.
   const clashes = useMemo(
-    () => detectClashes(records, role === "admin" ? "faculty" : "personal"),
-    [records, role],
+    () => detectClashes(baseRecords, dataScopeForRole(role)),
+    [baseRecords, role],
   );
-  const summary = useMemo(() => getSummary(records), [records]);
-  const displayName = username;
+  const summary = useMemo(() => getSummary(baseRecords), [baseRecords]);
+  const displayName = principal.displayName;
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? "GOOD MORNING" : hour < 18 ? "GOOD AFTERNOON" : "GOOD EVENING";
   const pageTitle =
     role === "admin"
       ? "Faculty Timetable"
@@ -249,14 +263,12 @@ export default function TimetableDashboard({
 
   function changeSemester(id: string) {
     setSemesterId(id);
-    setStatus("loading");
     setSelectedClass(null);
-    window.setTimeout(() => setStatus("ready"), 500);
+    showLoadingFor(500);
   }
 
   function retry() {
-    setStatus("loading");
-    window.setTimeout(() => setStatus("ready"), 650);
+    showLoadingFor(650);
   }
 
   return (
@@ -272,14 +284,16 @@ export default function TimetableDashboard({
           </div>
           <div className="header-actions">
             <ThemeToggle />
-            <button
-              type="button"
-              aria-label="Notifications"
-              onClick={() => setToast("You have no new timetable notifications.")}
-            >
-              <Icon name="bell" />
-              <i />
-            </button>
+            <AlertBell
+              onActivate={(message, clashCount) => {
+                setToast(message);
+                if (clashCount > 0) {
+                  document
+                    .getElementById("alerts-heading")
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
+              }}
+            />
             <button
               type="button"
               className="avatar-button"
@@ -303,7 +317,9 @@ export default function TimetableDashboard({
 
         <div className="page-intro">
           <div>
-            <p>GOOD MORNING, {displayName.toUpperCase()}</p>
+            <p>
+              {greeting}, {displayName.toUpperCase()}
+            </p>
             <h1>{pageTitle}</h1>
             <span>
               {role === "admin"
@@ -333,7 +349,7 @@ export default function TimetableDashboard({
             onChange={(event) => changeSemester(event.target.value)}
             aria-label="Select academic semester"
           >
-            {DEMO_SEMESTERS.map((semester) => (
+            {semesters.map((semester) => (
               <option value={semester.id} key={semester.id}>
                 {semester.label}
               </option>
@@ -451,7 +467,7 @@ export default function TimetableDashboard({
               description="No timetable records are available for this semester. No sample records have been fabricated."
               icon={<Icon name="calendar" />}
               action={
-                <SecondaryButton type="button" onClick={() => changeSemester(DEMO_SEMESTERS[0].id)}>
+                <SecondaryButton type="button" onClick={() => changeSemester(CURRENT_SEMESTER_ID)}>
                   Return to current semester
                 </SecondaryButton>
               }
@@ -513,7 +529,7 @@ export default function TimetableDashboard({
           )}
         </section>
 
-        {status === "ready" && records.length > 0 && (
+        {status === "ready" && baseRecords.length > 0 && (
           <>
             <section className="alerts-section" aria-labelledby="alerts-heading">
               <div className="section-heading">
@@ -531,7 +547,11 @@ export default function TimetableDashboard({
                     <div>
                       <strong>Timetable Clash Detected</strong>
                       <p>
-                        {clash.first.courseCode} overlaps with {clash.second.courseCode}.
+                        {clash.first.courseCode} overlaps with {clash.second.courseCode}
+                        {role === "admin" && clash.reasons.length
+                          ? ` (${clash.reasons.map((reason) => CLASH_REASON_LABELS[reason]).join(", ")})`
+                          : ""}
+                        .
                       </p>
                       <span>
                         {WEEKDAYS.find((day) => day.id === clash.day)?.label} ·{" "}
@@ -559,7 +579,11 @@ export default function TimetableDashboard({
               <div className="section-heading">
                 <div>
                   <h2 id="summary-heading">Weekly Summary</h2>
-                  <p>Calculated from this timetable.</p>
+                  <p>
+                    {searchQuery.trim()
+                      ? "Calculated from the full timetable, not only search results."
+                      : "Calculated from this timetable."}
+                  </p>
                 </div>
               </div>
               <div className="summary-grid">
@@ -581,7 +605,7 @@ export default function TimetableDashboard({
                   <span>
                     <Icon name="clock" />
                   </span>
-                  <strong>{summary.contactHours}h</strong>
+                  <strong>{Number(summary.contactHours.toFixed(1))}h</strong>
                   <small>Contact hours</small>
                 </article>
                 <article>
@@ -601,8 +625,7 @@ export default function TimetableDashboard({
         activeItem="timetable"
         allowedItems={navigationForRole(role)}
         onNavigate={(item) => {
-          if (item === "analytics") onNavigateAnalytics();
-          if (item === "rooms") onNavigateRooms();
+          if (item !== "timetable") onNavigate(item);
         }}
         onLogout={onLogout}
       />
@@ -650,12 +673,26 @@ export default function TimetableDashboard({
                 <dt>
                   <Icon name="user" /> Lecturer
                 </dt>
-                <dd>{selectedClass.lecturer ?? "Not provided"}</dd>
+                <dd>
+                  {selectedClass.lecturers?.map((lecturer) => lecturer.name).join(", ") ??
+                    selectedClass.lecturer ??
+                    "Not provided"}
+                </dd>
               </div>
+              {role !== "student" && selectedClass.studentGroups?.length ? (
+                <div>
+                  <dt>
+                    <Icon name="user" /> Groups
+                  </dt>
+                  <dd>Group {selectedClass.studentGroups.join(", ")}</dd>
+                </div>
+              ) : null}
             </dl>
-            <p className="detail-demo-note">
-              Demo record · This is illustrative data, not a verified live TTMS class.
-            </p>
+            {demoMode && (
+              <p className="detail-demo-note">
+                Demo record · This is illustrative data, not a verified live TTMS class.
+              </p>
+            )}
           </section>
         </div>
       )}

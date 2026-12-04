@@ -1,4 +1,4 @@
-import type { TimetableClass, TimetableClash, Weekday } from "../types/timetable";
+import type { ClashReason, TimetableClass, TimetableClash, Weekday } from "../types/timetable";
 
 export const WEEKDAYS: { id: Weekday; short: string; label: string }[] = [
   { id: "monday", short: "MON", label: "Monday" },
@@ -20,18 +20,39 @@ export function formatTime(value: string) {
   return `${displayHours}:${String(minutes).padStart(2, "0")} ${period}`;
 }
 
-function sharesFacultyResource(first: TimetableClass, second: TimetableClass) {
-  const sharedRoom = Boolean(first.room && second.room && first.room === second.room);
-  const sharedLecturer = (first.lecturerIds ?? []).some((id) => second.lecturerIds?.includes(id));
-  const sharedGroup = (first.studentGroups ?? []).some((group) =>
-    second.studentGroups?.includes(group),
-  );
-  return sharedRoom || sharedLecturer || sharedGroup;
+function intersects(first: string[] | undefined, second: string[] | undefined) {
+  return (first ?? []).some((value) => second?.includes(value));
+}
+
+/**
+ * Reasons two overlapping faculty sessions genuinely conflict. A group number is
+ * only meaningful inside its course: group "01" of SECR2043 and group "01" of
+ * SEJC2203 are different sections with different students, so a shared group only
+ * counts when the course code is the same.
+ */
+export function getSharedResources(first: TimetableClass, second: TimetableClass): ClashReason[] {
+  const reasons: ClashReason[] = [];
+  if (first.room && second.room && normaliseCode(first.room) === normaliseCode(second.room)) {
+    reasons.push("room");
+  }
+  if (intersects(first.lecturerIds, second.lecturerIds)) reasons.push("lecturer");
+  if (
+    normaliseCode(first.courseCode) === normaliseCode(second.courseCode) &&
+    intersects(first.studentGroups, second.studentGroups)
+  ) {
+    reasons.push("section");
+  }
+  if (intersects(first.studentIds, second.studentIds)) reasons.push("student");
+  return reasons;
+}
+
+function normaliseCode(value: string) {
+  return value.trim().toUpperCase();
 }
 
 export function detectClashes(
   classes: TimetableClass[],
-  scope: "personal" | "faculty" = "personal",
+  scope: "personal" | "teaching" | "faculty" = "personal",
 ): TimetableClash[] {
   const clashes: TimetableClash[] = [];
 
@@ -49,19 +70,25 @@ export function detectClashes(
         const secondStart = timeToMinutes(second.startTime);
         const secondEnd = timeToMinutes(second.endTime);
 
+        // Back-to-back sessions (one ends exactly when the next starts) do not overlap.
         const overlaps = firstStart < secondEnd && secondStart < firstEnd;
-        const affectsSameResource = scope === "personal" || sharesFacultyResource(first, second);
+        if (!overlaps) continue;
 
-        if (overlaps && affectsSameResource) {
-          clashes.push({
-            id: `${first.id}-${second.id}`,
-            day,
-            first,
-            second,
-            overlapStart: firstStart > secondStart ? first.startTime : second.startTime,
-            overlapEnd: firstEnd < secondEnd ? first.endTime : second.endTime,
-          });
-        }
+        // In a personal or teaching timetable every record belongs to the same
+        // person, so any overlap is a clash. Faculty-wide, two sessions only clash
+        // when they compete for the same room, lecturer, course section or student.
+        const reasons = getSharedResources(first, second);
+        if (scope === "faculty" && reasons.length === 0) continue;
+
+        clashes.push({
+          id: `${first.id}-${second.id}`,
+          day,
+          first,
+          second,
+          overlapStart: firstStart > secondStart ? first.startTime : second.startTime,
+          overlapEnd: firstEnd < secondEnd ? first.endTime : second.endTime,
+          reasons,
+        });
       }
     }
   });
@@ -71,7 +98,7 @@ export function detectClashes(
 
 export function getSummary(classes: TimetableClass[]) {
   const totalMinutes = classes.reduce(
-    (sum, item) => sum + timeToMinutes(item.endTime) - timeToMinutes(item.startTime),
+    (sum, item) => sum + Math.max(0, timeToMinutes(item.endTime) - timeToMinutes(item.startTime)),
     0,
   );
   const activeDays = new Set(classes.map((item) => item.day)).size;

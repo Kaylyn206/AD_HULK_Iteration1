@@ -103,3 +103,37 @@ export function formatDuration(minutes: number) {
   if (!remainingMinutes) return `${hours}h`;
   return `${hours}h ${remainingMinutes}m`;
 }
+
+export type LecturerLoad = {
+  id: string;
+  name: string;
+  sessions: number;
+  minutes: number;
+  courses: string[];
+};
+
+/**
+ * Teaching load per lecturer. A co-taught session counts in full for each of its
+ * lecturers. Sessions without lecturer IDs are left out rather than guessed.
+ */
+export function getLecturerLoad(classes: TimetableClass[]): LecturerLoad[] {
+  const loads = new Map<string, LecturerLoad>();
+  classes.forEach((item) => {
+    const minutes = Math.max(0, timeToMinutes(item.endTime) - timeToMinutes(item.startTime));
+    const lecturers =
+      item.lecturers ?? (item.lecturerIds ?? []).map((id) => ({ id, name: item.lecturer ?? id }));
+    lecturers.forEach(({ id, name }) => {
+      const current = loads.get(id) ?? { id, name, sessions: 0, minutes: 0, courses: [] };
+      current.sessions += 1;
+      current.minutes += minutes;
+      if (!current.courses.includes(item.courseCode)) current.courses.push(item.courseCode);
+      loads.set(id, current);
+    });
+  });
+  return [...loads.values()].sort(
+    (first, second) =>
+      second.minutes - first.minutes ||
+      second.sessions - first.sessions ||
+      first.name.localeCompare(second.name),
+  );
+}

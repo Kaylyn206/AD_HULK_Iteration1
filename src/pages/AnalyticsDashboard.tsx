@@ -1,9 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
-import { BottomNavigation, EmptyState, SecondaryButton, ThemeToggle } from "../components/ui";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  BottomNavigation,
+  EmptyState,
+  SecondaryButton,
+  ThemeToggle,
+  type NavigationItem,
+} from "../components/ui";
+import AlertBell from "../components/AlertBell";
 import { navigationForRole } from "../auth/rbac";
+import { useActiveSession } from "../auth/SessionContext";
 import GoogleChart from "../components/GoogleChart";
-import { DEMO_SEMESTERS, getDemoTimetable } from "../data/demoTimetable";
-import type { UserRole, Weekday } from "../types/timetable";
+import { CURRENT_SEMESTER_ID, getSemesters, getTimetableForSession } from "../data/timetableSource";
+import type { Weekday } from "../types/timetable";
 import {
   calculateDailyWorkload,
   calculateFreeTimeGaps,
@@ -11,17 +19,13 @@ import {
   formatDuration,
   getCourseDistribution,
   getFreeTimeSummary,
+  getLecturerLoad,
 } from "../utils/analytics";
 import { formatTime, timeToMinutes, WEEKDAYS } from "../utils/timetable";
 import { useTheme } from "../theme";
 
 type AnalyticsDashboardProps = {
-  username: string;
-  principalId: string;
-  role: UserRole;
-  demoMode: boolean;
-  onNavigateTimetable: () => void;
-  onNavigateRooms: () => void;
+  onNavigate: (screen: NavigationItem) => void;
   onLogout: () => void;
 };
 
@@ -89,26 +93,23 @@ function Icon({ name }: { name: AnalyticsIcon }) {
   );
 }
 
-export default function AnalyticsDashboard({
-  username,
-  principalId,
-  role,
-  demoMode,
-  onNavigateTimetable,
-  onNavigateRooms,
-  onLogout,
-}: AnalyticsDashboardProps) {
+export default function AnalyticsDashboard({ onNavigate, onLogout }: AnalyticsDashboardProps) {
   const { theme } = useTheme();
-  const [semesterId, setSemesterId] = useState(DEMO_SEMESTERS[0].id);
-  const [week, setWeek] = useState("1");
+  const { session, principal, isDemo: demoMode } = useActiveSession();
+  const role = principal.role;
+  const isFaculty = role === "admin";
+  const semesters = getSemesters();
+  const [semesterId, setSemesterId] = useState(CURRENT_SEMESTER_ID);
+  const [courseFilter, setCourseFilter] = useState("all");
   const [weekday, setWeekday] = useState<"all" | Weekday>("all");
   const [loading, setLoading] = useState(true);
   const [profileOpen, setProfileOpen] = useState(false);
   const [toast, setToast] = useState("");
+  const loadingTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setLoading(false), 550);
-    return () => window.clearTimeout(timer);
+    loadingTimer.current = window.setTimeout(() => setLoading(false), 550);
+    return () => window.clearTimeout(loadingTimer.current);
   }, []);
 
   useEffect(() => {
@@ -117,17 +118,31 @@ export default function AnalyticsDashboard({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const selectedSemester = DEMO_SEMESTERS.find((item) => item.id === semesterId)!;
-  const semesterRecords =
-    semesterId === DEMO_SEMESTERS[0].id
-      ? demoMode
-        ? getDemoTimetable(role, principalId)
-        : []
-      : [];
+  const selectedSemester = semesters.find((item) => item.id === semesterId) ?? semesters[0];
+  // Memoised so downstream memos (and the Google Charts fed by them) keep stable
+  // references between renders.
+  const semesterRecords = useMemo(
+    () => getTimetableForSession(session, semesterId),
+    [semesterId, session],
+  );
+  const courseOptions = useMemo(
+    () =>
+      [...new Map(semesterRecords.map((item) => [item.courseCode, item.courseName])).entries()]
+        .map(([code, name]) => ({ code, name }))
+        .sort((first, second) => first.code.localeCompare(second.code)),
+    [semesterRecords],
+  );
+  const activeCourse = courseOptions.some((course) => course.code === courseFilter)
+    ? courseFilter
+    : "all";
   const records = useMemo(
     () =>
-      weekday === "all" ? semesterRecords : semesterRecords.filter((item) => item.day === weekday),
-    [semesterRecords, weekday],
+      semesterRecords.filter(
+        (item) =>
+          (weekday === "all" || item.day === weekday) &&
+          (activeCourse === "all" || item.courseCode === activeCourse),
+      ),
+    [activeCourse, semesterRecords, weekday],
   );
   const uniqueRecords = useMemo(
     () => [...new Map(records.map((item) => [item.id, item])).values()],
@@ -138,8 +153,14 @@ export default function AnalyticsDashboard({
   const gaps = useMemo(() => calculateFreeTimeGaps(uniqueRecords), [uniqueRecords]);
   const freeTime = useMemo(() => getFreeTimeSummary(gaps), [gaps]);
   const courses = useMemo(() => getCourseDistribution(uniqueRecords), [uniqueRecords]);
+  const lecturerLoad = useMemo(
+    () => (isFaculty ? getLecturerLoad(uniqueRecords) : []),
+    [isFaculty, uniqueRecords],
+  );
   const totalMinutes = workload.reduce((sum, item) => sum + item.minutes, 0);
-  const displayName = username;
+  const activeDayCount = workload.filter((item) => item.classCount > 0).length;
+  const displayName = principal.displayName;
+  const subject = isFaculty ? "The faculty timetable" : "Your timetable";
   const activeWorkload = workload.filter((item) => item.classCount > 0);
   const lightestMinutes = activeWorkload.length
     ? Math.min(...activeWorkload.map((item) => item.minutes))
@@ -213,13 +234,16 @@ export default function AnalyticsDashboard({
   function updateFilter(action: () => void) {
     action();
     setLoading(true);
-    window.setTimeout(() => setLoading(false), 320);
+    window.clearTimeout(loadingTimer.current);
+    loadingTimer.current = window.setTimeout(() => setLoading(false), 320);
   }
 
+  const countLabel = (count: number) =>
+    isFaculty ? (count === 1 ? "session" : "sessions") : count === 1 ? "class" : "classes";
   const busiestDescription =
     busiest.days.length > 1
       ? `${busiest.days.map((item) => item.label).join(" and ")} are tied at ${formatDuration(busiest.minutes)} each.`
-      : `${busiest.days[0]?.label ?? "No day"} is your busiest day, with ${formatDuration(busiest.minutes)} across ${busiest.days[0]?.classCount ?? 0} classes.`;
+      : `${busiest.days[0]?.label ?? "No day"} is ${isFaculty ? "the faculty's" : "your"} busiest day, with ${formatDuration(busiest.minutes)} across ${busiest.days[0]?.classCount ?? 0} ${countLabel(busiest.days[0]?.classCount ?? 0)}.`;
 
   return (
     <main className="app-shell dashboard-shell analytics-shell">
@@ -234,13 +258,7 @@ export default function AnalyticsDashboard({
           </div>
           <div className="header-actions">
             <ThemeToggle />
-            <button
-              type="button"
-              aria-label="Notifications"
-              onClick={() => setToast("You have no new analytics notifications.")}
-            >
-              <Icon name="bell" />
-            </button>
+            <AlertBell onActivate={(message) => setToast(message)} />
             <button
               type="button"
               className="avatar-button"
@@ -308,7 +326,7 @@ export default function AnalyticsDashboard({
                 value={semesterId}
                 onChange={(event) => updateFilter(() => setSemesterId(event.target.value))}
               >
-                {DEMO_SEMESTERS.map((semester) => (
+                {semesters.map((semester) => (
                   <option value={semester.id} key={semester.id}>
                     {semester.label}
                   </option>
@@ -316,14 +334,16 @@ export default function AnalyticsDashboard({
               </select>
             </label>
             <label>
-              <span>Academic Week</span>
+              <span>Course</span>
               <select
-                value={week}
-                onChange={(event) => updateFilter(() => setWeek(event.target.value))}
+                value={activeCourse}
+                onChange={(event) => updateFilter(() => setCourseFilter(event.target.value))}
+                disabled={!courseOptions.length}
               >
-                {Array.from({ length: 14 }, (_, index) => (
-                  <option value={String(index + 1)} key={index + 1}>
-                    Week {index + 1}
+                <option value="all">All courses</option>
+                {courseOptions.map((course) => (
+                  <option value={course.code} key={course.code} title={course.name}>
+                    {course.code}
                   </option>
                 ))}
               </select>
@@ -347,7 +367,8 @@ export default function AnalyticsDashboard({
           </div>
           {demoMode && (
             <p className="filter-note">
-              Demo schedule repeats weekly. Week {week} uses the same labelled sample records.
+              Demo records describe one repeating teaching week. Week-by-week variation is not
+              available from the data source.
             </p>
           )}
         </section>
@@ -368,7 +389,8 @@ export default function AnalyticsDashboard({
                 type="button"
                 onClick={() =>
                   updateFilter(() => {
-                    setSemesterId(DEMO_SEMESTERS[0].id);
+                    setSemesterId(CURRENT_SEMESTER_ID);
+                    setCourseFilter("all");
                     setWeekday("all");
                   })
                 }
@@ -384,15 +406,18 @@ export default function AnalyticsDashboard({
                 <Icon name="calendar" />
               </span>
               <div>
-                <small>Total Classes This Week</small>
+                <small>{isFaculty ? "Faculty Sessions per Week" : "Total Classes per Week"}</small>
                 <strong>{uniqueRecords.length}</strong>
                 <p>
                   {weekday === "all"
                     ? "Scheduled sessions across Monday to Friday"
                     : `Scheduled sessions on ${WEEKDAYS.find((day) => day.id === weekday)?.label}`}
+                  {activeCourse !== "all" ? ` · ${activeCourse}` : ""}
                 </p>
               </div>
-              <span className="week-chip">WEEK {week}</span>
+              <span className="week-chip">
+                {weekday === "all" ? "MON–FRI" : WEEKDAYS.find((day) => day.id === weekday)?.short}
+              </span>
             </section>
 
             <section className="analytics-section" aria-labelledby="workload-heading">
@@ -425,7 +450,7 @@ export default function AnalyticsDashboard({
                 <Icon name="spark" />
               </span>
               <div>
-                <small>Your Busiest Day</small>
+                <small>{isFaculty ? "Busiest Faculty Day" : "Your Busiest Day"}</small>
                 <h2>
                   {busiest.days.length > 1
                     ? busiest.days.map((item) => item.label).join(" & ")
@@ -436,82 +461,149 @@ export default function AnalyticsDashboard({
               <strong>{formatDuration(busiest.minutes)}</strong>
             </section>
 
-            <section className="analytics-section free-time-section" aria-labelledby="free-heading">
-              <div className="section-heading">
-                <div>
-                  <h2 id="free-heading">Free-Time Analysis</h2>
-                  <p>Internal gaps between consecutive classes.</p>
+            {isFaculty ? (
+              <section
+                className="analytics-section free-time-section"
+                aria-labelledby="lecturer-load-heading"
+              >
+                <div className="section-heading">
+                  <div>
+                    <h2 id="lecturer-load-heading">Lecturer Teaching Load</h2>
+                    <p>
+                      Scheduled sessions and hours per lecturer. Co-taught sessions count for each.
+                    </p>
+                  </div>
                 </div>
-              </div>
-              <div className="free-stats">
-                <article>
-                  <small>Total gaps</small>
-                  <strong>{gaps.length}</strong>
-                  <span>{formatDuration(freeTime.totalMinutes)} combined</span>
-                </article>
-                <article>
-                  <small>Average gap</small>
-                  <strong>{formatDuration(freeTime.averageMinutes)}</strong>
-                  <span>Between classes</span>
-                </article>
-                <article>
-                  <small>Longest break</small>
-                  <strong>
-                    {freeTime.longestGap ? formatDuration(freeTime.longestGap.minutes) : "None"}
-                  </strong>
-                  <span>
-                    {freeTime.longestGap
-                      ? WEEKDAYS.find((day) => day.id === freeTime.longestGap?.day)?.label
-                      : "No internal gaps"}
-                  </span>
-                </article>
-              </div>
+                <div className="free-stats">
+                  <article>
+                    <small>Lecturers</small>
+                    <strong>{lecturerLoad.length}</strong>
+                    <span>With scheduled sessions</span>
+                  </article>
+                  <article>
+                    <small>Highest load</small>
+                    <strong>
+                      {lecturerLoad[0] ? formatDuration(lecturerLoad[0].minutes) : "None"}
+                    </strong>
+                    <span>{lecturerLoad[0]?.name ?? "No lecturer data"}</span>
+                  </article>
+                  <article>
+                    <small>Average load</small>
+                    <strong>
+                      {lecturerLoad.length
+                        ? formatDuration(
+                            Math.round(
+                              lecturerLoad.reduce((sum, item) => sum + item.minutes, 0) /
+                                lecturerLoad.length,
+                            ),
+                          )
+                        : "None"}
+                    </strong>
+                    <span>Per lecturer</span>
+                  </article>
+                </div>
+                {lecturerLoad.length ? (
+                  <div className="room-usage-list">
+                    {lecturerLoad.map((item) => (
+                      <article key={item.id}>
+                        <span>
+                          <strong>{item.name}</strong>
+                          <small>{item.courses.join(", ")}</small>
+                        </span>
+                        <span>
+                          <b>{item.sessions}</b> {item.sessions === 1 ? "session" : "sessions"}
+                          <small>{formatDuration(item.minutes)}</small>
+                        </span>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="analytics-inline-empty">
+                    No lecturer assignments are recorded for this selection.
+                  </div>
+                )}
+              </section>
+            ) : (
+              <section
+                className="analytics-section free-time-section"
+                aria-labelledby="free-heading"
+              >
+                <div className="section-heading">
+                  <div>
+                    <h2 id="free-heading">Free-Time Analysis</h2>
+                    <p>Internal gaps between consecutive classes.</p>
+                  </div>
+                </div>
+                <div className="free-stats">
+                  <article>
+                    <small>Total gaps</small>
+                    <strong>{gaps.length}</strong>
+                    <span>{formatDuration(freeTime.totalMinutes)} combined</span>
+                  </article>
+                  <article>
+                    <small>Average gap</small>
+                    <strong>{formatDuration(freeTime.averageMinutes)}</strong>
+                    <span>Between classes</span>
+                  </article>
+                  <article>
+                    <small>Longest break</small>
+                    <strong>
+                      {freeTime.longestGap ? formatDuration(freeTime.longestGap.minutes) : "None"}
+                    </strong>
+                    <span>
+                      {freeTime.longestGap
+                        ? WEEKDAYS.find((day) => day.id === freeTime.longestGap?.day)?.label
+                        : "No internal gaps"}
+                    </span>
+                  </article>
+                </div>
 
-              {gaps.length ? (
-                <div className="timeline-list">
-                  {WEEKDAYS.map((day) => {
-                    const dayClasses = uniqueRecords
-                      .filter((item) => item.day === day.id)
-                      .sort(
-                        (first, second) =>
-                          timeToMinutes(first.startTime) - timeToMinutes(second.startTime),
-                      );
-                    if (dayClasses.length < 2) return null;
-                    return (
-                      <div className="day-timeline" key={day.id}>
-                        <strong>{day.label}</strong>
-                        <div>
-                          {dayClasses.map((item, index) => {
-                            const next = dayClasses[index + 1];
-                            const gapMinutes = next
-                              ? timeToMinutes(next.startTime) - timeToMinutes(item.endTime)
-                              : 0;
-                            return (
-                              <span className="timeline-pair" key={item.id}>
-                                <span className="timeline-class" title={item.courseName}>
-                                  {item.courseCode}
-                                  <small>{formatTime(item.startTime)}</small>
-                                </span>
-                                {gapMinutes > 0 && (
-                                  <span className="timeline-gap">
-                                    Free
-                                    <small>{formatDuration(gapMinutes)}</small>
+                {gaps.length ? (
+                  <div className="timeline-list">
+                    {WEEKDAYS.map((day) => {
+                      const dayClasses = uniqueRecords
+                        .filter((item) => item.day === day.id)
+                        .sort(
+                          (first, second) =>
+                            timeToMinutes(first.startTime) - timeToMinutes(second.startTime),
+                        );
+                      if (dayClasses.length < 2) return null;
+                      return (
+                        <div className="day-timeline" key={day.id}>
+                          <strong>{day.label}</strong>
+                          <div>
+                            {dayClasses.map((item, index) => {
+                              const next = dayClasses[index + 1];
+                              const gapMinutes = next
+                                ? timeToMinutes(next.startTime) - timeToMinutes(item.endTime)
+                                : 0;
+                              return (
+                                <span className="timeline-pair" key={item.id}>
+                                  <span className="timeline-class" title={item.courseName}>
+                                    {item.courseCode}
+                                    <small>{formatTime(item.startTime)}</small>
                                   </span>
-                                )}
-                              </span>
-                            );
-                          })}
+                                  {gapMinutes > 0 && (
+                                    <span className="timeline-gap">
+                                      Free
+                                      <small>{formatDuration(gapMinutes)}</small>
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="analytics-inline-empty">
-                  No internal free-time gaps exist for this selection.
-                </div>
-              )}
-            </section>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="analytics-inline-empty">
+                    No internal free-time gaps exist for this selection.
+                  </div>
+                )}
+              </section>
+            )}
 
             <section className="analytics-section chart-card" aria-labelledby="column-heading">
               <div className="section-heading">
@@ -558,7 +650,11 @@ export default function AnalyticsDashboard({
               <div className="section-heading">
                 <div>
                   <h2 id="insights-heading">Academic Insights</h2>
-                  <p>Generated from your selected timetable.</p>
+                  <p>
+                    {isFaculty
+                      ? "Generated from the selected faculty timetable."
+                      : "Generated from your selected timetable."}
+                  </p>
                 </div>
               </div>
               <div className="insights-list">
@@ -575,8 +671,8 @@ export default function AnalyticsDashboard({
                     </span>
                     <p>
                       {lightestDays.map((day) => day.label).join(" and ")}{" "}
-                      {lightestDays.length > 1 ? "are" : "is"} your lightest active{" "}
-                      {lightestDays.length > 1 ? "days" : "day"} at{" "}
+                      {lightestDays.length > 1 ? "are" : "is"} {isFaculty ? "the" : "your"} lightest
+                      active {lightestDays.length > 1 ? "days" : "day"} at{" "}
                       {formatDuration(lightestMinutes)}.
                     </p>
                   </article>
@@ -586,11 +682,17 @@ export default function AnalyticsDashboard({
                     <Icon name="clock" />
                   </span>
                   <p>
-                    You have {formatDuration(totalMinutes)} of weekly contact time, averaging{" "}
-                    {formatDuration(Math.round(totalMinutes / 5))} per weekday.
+                    {isFaculty
+                      ? `${subject} schedules ${formatDuration(totalMinutes)} of teaching`
+                      : role === "lecturer"
+                        ? `You teach ${formatDuration(totalMinutes)}`
+                        : `You have ${formatDuration(totalMinutes)} of contact time`}
+                    {weekday === "all"
+                      ? `, averaging ${formatDuration(Math.round(totalMinutes / Math.max(1, activeDayCount)))} per active day (${activeDayCount} of 5 weekdays).`
+                      : ` on ${WEEKDAYS.find((day) => day.id === weekday)?.label}.`}
                   </p>
                 </article>
-                {freeTime.longestGap && (
+                {!isFaculty && freeTime.longestGap && (
                   <article>
                     <span>
                       <Icon name="clock" />
@@ -611,8 +713,7 @@ export default function AnalyticsDashboard({
         activeItem="analytics"
         allowedItems={navigationForRole(role)}
         onNavigate={(item) => {
-          if (item === "timetable") onNavigateTimetable();
-          if (item === "rooms") onNavigateRooms();
+          if (item !== "analytics") onNavigate(item);
         }}
         onLogout={onLogout}
       />

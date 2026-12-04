@@ -78,12 +78,17 @@ export default function LoginPage({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const nextErrors = demoMode
-      ? {}
-      : {
-          ...(!identifier.trim() ? { identifier: `Enter your ${selectedRole.idLabel}.` } : {}),
-          ...(!password ? { password: "Enter your password." } : {}),
-        };
+    // Demo Mode needs a demo account ID; the password is never checked or sent.
+    const nextErrors = {
+      ...(!identifier.trim()
+        ? {
+            identifier: demoMode
+              ? `Enter a demo ${selectedRole.idLabel}.`
+              : `Enter your ${selectedRole.idLabel}.`,
+          }
+        : {}),
+      ...(!demoMode && !password ? { password: "Enter your password." } : {}),
+    };
     setErrors(nextErrors);
     setMessage("");
 
@@ -172,6 +177,7 @@ export default function LoginPage({
               autoComplete="current-password"
               placeholder="Enter your password"
               error={errors.password}
+              hint={demoMode ? "Not required in Demo Mode. Passwords are never sent." : undefined}
               leadingIcon={<LockIcon />}
               trailingAction={
                 <button
@@ -192,7 +198,9 @@ export default function LoginPage({
                   checked={rememberMe}
                   onChange={(event) => setRememberMe(event.target.checked)}
                 />
-                <span>Remember me</span>
+                <span title="Keeps the demo session on this device for 7 days. Only the demo ID is stored.">
+                  Remember me
+                </span>
               </label>
               <button
                 type="button"

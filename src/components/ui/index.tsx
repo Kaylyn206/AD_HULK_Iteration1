@@ -1,8 +1,10 @@
 import { useId, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { useTheme } from "../../theme";
 
-function cx(...classes: Array<string | false | null | undefined>) {
-  return classes.filter(Boolean).join(" ");
+function cx(...classes: unknown[]) {
+  return classes
+    .filter((value): value is string => typeof value === "string" && value !== "")
+    .join(" ");
 }
 
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {

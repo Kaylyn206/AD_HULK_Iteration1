@@ -52,7 +52,7 @@ export function getRoomUsage(rooms: Room[], bookings: RoomBooking[], day: Weekda
       );
       const minutes = roomBookings.reduce(
         (total, booking) =>
-          total + timeToMinutes(booking.endTime) - timeToMinutes(booking.startTime),
+          total + Math.max(0, timeToMinutes(booking.endTime) - timeToMinutes(booking.startTime)),
         0,
       );
       return { room, sessions: roomBookings.length, minutes };

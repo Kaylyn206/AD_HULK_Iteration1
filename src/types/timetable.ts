@@ -27,6 +27,9 @@ export type AuthenticatedPrincipal = {
   role: UserRole;
 };
 
+/** Why two faculty sessions conflict. */
+export type ClashReason = "room" | "lecturer" | "section" | "student";
+
 export type TimetableClash = {
   id: string;
   day: Weekday;
@@ -34,6 +37,8 @@ export type TimetableClash = {
   second: TimetableClass;
   overlapStart: string;
   overlapEnd: string;
+  /** Resources both sessions share. Empty for a personal overlap with no shared resource. */
+  reasons: ClashReason[];
 };
 
 export type SemesterOption = {

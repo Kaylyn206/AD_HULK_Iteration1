@@ -3,29 +3,10 @@ import AnalyticsDashboard from "./pages/AnalyticsDashboard";
 import LoginPage, { type LoginSubmission } from "./pages/LoginPage";
 import RoomDashboard from "./pages/RoomDashboard";
 import TimetableDashboard from "./pages/TimetableDashboard";
-import type { UserRole } from "./types/timetable";
 import { ThemeToggle } from "./components/ui";
-import { canAccessScreen } from "./auth/rbac";
-import { resolveDemoPrincipal } from "./data/demoTimetable";
-
-type DemoSession = {
-  id: string;
-  role: UserRole;
-  principalId: string;
-  displayName: string;
-  createdAt: number;
-};
-
-function createDemoSessionId() {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-
-  // Some Android WebViews and older Samsung Internet versions do not expose
-  // randomUUID. Demo sessions are memory-only, so a non-cryptographic fallback
-  // is sufficient and avoids aborting the login click handler.
-  return `demo-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
+import { canAccessScreen, type Screen } from "./auth/rbac";
+import { createDemoSession } from "./auth/session";
+import { useSessionContext } from "./auth/SessionContext";
 
 class AnalyticsBoundary extends Component<
   { children: ReactNode; onBack: () => void; onLogout: () => void },
@@ -86,116 +67,70 @@ class AnalyticsBoundary extends Component<
 }
 
 export default function App() {
-  const [role, setRole] = useState<UserRole>("student");
-  const [username, setUsername] = useState("");
-  const [demoMode, setDemoMode] = useState(true);
+  const { session, startSession, endSession } = useSessionContext();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [authenticated, setAuthenticated] = useState(false);
-  const [demoSession, setDemoSession] = useState<DemoSession | null>(null);
-  const [authenticatedScreen, setAuthenticatedScreen] = useState<
-    "timetable" | "analytics" | "rooms"
-  >("timetable");
+  const [screen, setScreen] = useState<Screen>("timetable");
 
   async function handleLogin(submission: LoginSubmission) {
     setError("");
-    setRole(submission.role);
-    setUsername(submission.identifier);
-    setDemoMode(submission.demoMode);
 
-    setLoading(true);
-    try {
-      if (submission.demoMode) {
-        await new Promise((resolve) => window.setTimeout(resolve, 650));
-        const principal = resolveDemoPrincipal(submission.role, submission.identifier);
-        setUsername(principal.displayName);
-        setDemoSession({
-          id: createDemoSessionId(),
-          role: principal.role,
-          principalId: principal.id,
-          displayName: principal.displayName,
-          createdAt: Date.now(),
-        });
-        setAuthenticatedScreen("timetable");
-        setAuthenticated(true);
-        return;
-      }
-
-      // Real credentials must never be sent until a secure server-side TTMS
-      // authentication flow is available and its response contract is verified.
+    if (!submission.demoMode) {
+      // Real credentials are never sent: TTMS only offers authentication over
+      // unencrypted HTTP, and no secure, approved alternative is available yet.
       setError(
         "Live TTMS authentication is currently unavailable. Enable Demo Mode to explore the application safely.",
       );
-    } catch {
-      setError(
-        "Unable to reach the authentication service. Your credentials were not stored. Try Demo Mode.",
-      );
+      return;
+    }
+
+    setLoading(true);
+    try {
+      await new Promise((resolve) => window.setTimeout(resolve, 650));
+      const result = createDemoSession(submission.role, submission.identifier, {
+        remembered: submission.rememberMe,
+      });
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      setScreen("timetable");
+      startSession(result.session);
     } finally {
       setLoading(false);
     }
   }
 
   function handleLogout() {
-    setAuthenticated(false);
-    setDemoSession(null);
-    setAuthenticatedScreen("timetable");
+    endSession();
+    setScreen("timetable");
     setError("");
   }
 
-  if (authenticated) {
-    const activeUsername = demoSession?.displayName ?? username.trim();
-    const activeRole = demoSession?.role ?? role;
-    const principalId = demoSession?.principalId ?? username.trim();
-    const isDemoSession = demoSession !== null;
-    const safeScreen = canAccessScreen(activeRole, authenticatedScreen)
-      ? authenticatedScreen
-      : "timetable";
+  if (!session) {
+    return <LoginPage loading={loading} authenticationError={error} onLogin={handleLogin} />;
+  }
 
-    if (safeScreen === "analytics") {
-      return (
-        <AnalyticsBoundary
-          onBack={() => setAuthenticatedScreen("timetable")}
-          onLogout={handleLogout}
-        >
-          <AnalyticsDashboard
-            username={activeUsername}
-            principalId={principalId}
-            role={activeRole}
-            demoMode={isDemoSession}
-            onNavigateTimetable={() => setAuthenticatedScreen("timetable")}
-            onNavigateRooms={() => setAuthenticatedScreen("rooms")}
-            onLogout={handleLogout}
-          />
-        </AnalyticsBoundary>
-      );
-    }
+  const safeScreen = canAccessScreen(session.principal.role, screen) ? screen : "timetable";
+  const navigation = { onNavigate: setScreen, onLogout: handleLogout };
 
-    if (safeScreen === "rooms") {
-      return (
-        <RoomDashboard
-          username={activeUsername}
-          principalId={principalId}
-          role={activeRole}
-          demoMode={isDemoSession}
-          onNavigateTimetable={() => setAuthenticatedScreen("timetable")}
-          onNavigateAnalytics={() => setAuthenticatedScreen("analytics")}
-          onLogout={handleLogout}
-        />
-      );
-    }
-
+  // Pages are keyed by session id so a new sign-in never inherits the previous
+  // user's filters, search text or open dialogs.
+  if (safeScreen === "analytics") {
     return (
-      <TimetableDashboard
-        username={activeUsername}
-        principalId={principalId}
-        role={activeRole}
-        demoMode={isDemoSession}
-        onNavigateAnalytics={() => setAuthenticatedScreen("analytics")}
-        onNavigateRooms={() => setAuthenticatedScreen("rooms")}
+      <AnalyticsBoundary
+        key={session.id}
+        onBack={() => setScreen("timetable")}
         onLogout={handleLogout}
-      />
+      >
+        <AnalyticsDashboard {...navigation} />
+      </AnalyticsBoundary>
     );
   }
 
-  return <LoginPage loading={loading} authenticationError={error} onLogin={handleLogin} />;
+  if (safeScreen === "rooms") {
+    return <RoomDashboard key={session.id} {...navigation} />;
+  }
+
+  return <TimetableDashboard key={session.id} {...navigation} />;
 }

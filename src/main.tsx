@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./index.css";
 import { ThemeProvider } from "./theme";
+import { SessionProvider } from "./auth/SessionContext";
 
 type AppErrorBoundaryState = {
   hasError: boolean;
@@ -53,9 +54,11 @@ if (!rootElement) {
 ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
     <ThemeProvider>
-      <AppErrorBoundary>
-        <App />
-      </AppErrorBoundary>
+      <SessionProvider>
+        <AppErrorBoundary>
+          <App />
+        </AppErrorBoundary>
+      </SessionProvider>
     </ThemeProvider>
   </React.StrictMode>,
 );
